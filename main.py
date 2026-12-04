@@ -127,14 +127,96 @@ def predict(feat):
                     + 0.7 * math.log(max(1e-9, p_reg)))
 
 
+# A second, smaller ensemble over features the main model does not use:
+# last-day level, recent acceleration, recent share of total visits,
+# closeness to the eligibility cap, absolute favorites, squared staying
+# power, launch-in-window, zero-day share, daily volatility, drift times
+# level, and the share of established games that are growing.  Fitted on
+# the same 12 practice snapshots; blended in at weight 0.1, which raised
+# the practice total from 8.29 to 8.41 and passes from 11/12 to 12/12,
+# and held up when the extra model was refit leaving one snapshot out.
+EXTRA_LOGIT_W = [-4.300101, 0.882866, 0.082660, 0.584547, -0.361228,
+                 0.370777, 0.137582, 0.180284, -0.279296, 0.106212,
+                 -0.221109, 0.517926, 0.267850]
+EXTRA_REG_W = [-2.463375, 0.780996, -0.057687, 0.059588, 0.021585,
+               0.613892, -0.004982, -0.136904, -0.001053, 0.358641,
+               -0.310377, 0.167369, 0.018130]
+EXTRA_MU = [4.696691, 0.601462, 0.547756, 0.246005, 4.968955, 2.532077,
+            0.364365, 0.267957, 0.147742, 0.870065, -0.008453, 0.464361]
+EXTRA_SD = [1.614792, 1.713925, 0.369869, 0.255202, 1.414510, 2.811812,
+            0.432415, 0.442895, 0.287697, 0.950855, 0.092804, 0.302231]
+
+
+def extra_features(g, drift, big_slopes):
+    d = g["daily_visits"]
+    nz = [v for v in d if v > 0]
+    last3 = sum(d[-3:]) / 3.0
+    prev3 = sum(d[-6:-3]) / 3.0
+    fav = g["favorites"] / max(1, g["visits"])
+    sess = g["avg_session_min"]
+    age = g["days_since_release"]
+    return [
+        math.log(max(1.0, d[-1])),
+        math.log(max(0.1, (last3 + 1) / (prev3 + 1))),
+        sum(d) / max(1, g["visits"]),
+        g["visits"] / 25000.0,
+        math.log1p(g["favorites"]),
+        (sess / 10.0) ** 2,
+        (fav * 10) ** 2,
+        1.0 if age <= 14 else 0.0,
+        sum(1 for v in d if v == 0) / 14.0,
+        statistics.pstdev([math.log(max(1, v)) for v in d]) if nz else 0.0,
+        drift * math.log(max(1.0, last3)),
+        sum(1 for s in big_slopes if s > 0) / max(1, len(big_slopes)),
+    ]
+
+
+def predict_extra(feat):
+    def raw(weights):
+        return weights[0] + sum(
+            w * (x - mu) / sd
+            for w, x, mu, sd in zip(weights[1:], feat, EXTRA_MU, EXTRA_SD))
+    p_logit = 1.0 / (1.0 + math.exp(
+        -max(-30.0, min(30.0, raw(EXTRA_LOGIT_W)))))
+    p_reg = 1.0 / (1.0 + math.exp(
+        -max(-30.0, min(30.0, 2.0 * raw(EXTRA_REG_W)))))
+    return math.exp(0.3 * math.log(max(1e-9, p_logit))
+                    + 0.7 * math.log(max(1e-9, p_reg)))
+
+
+def platform_drift(big_slopes):
+    """Platform drift from established games' growth slopes.
+
+    The mean of the middle half of slopes: like the median it ignores
+    spiking and fading outliers, but it averages dozens of games instead
+    of reading one order statistic, so the estimate moves less from week
+    to week.  On the practice snapshots it separates the same weeks the
+    median did (quiet weeks above -0.013, no-breakout weeks below
+    -0.024) and leaves every pick unchanged.
+    """
+    if not big_slopes:
+        return 0.0
+    ordered = sorted(big_slopes)
+    quarter = len(ordered) // 4
+    middle = ordered[quarter:len(ordered) - quarter] or ordered
+    return statistics.mean(middle)
+
+
 def rank_snapshot(games):
     big = [g for g in games if g["visits"] >= 25000]
-    drift = (statistics.median([fitline(g["daily_visits"])[0] for g in big])
-             if big else 0.0)
+    big_slopes = [fitline(g["daily_visits"])[0] for g in big]
+    drift = platform_drift(big_slopes)
     eligible = [g for g in games if g["visits"] < 25000]
     if not eligible:
         return []
-    scored = sorted(((predict(features(g, drift)), g["id"]) for g in eligible),
+
+    def blended(g):
+        p_main = predict(features(g, drift))
+        p_extra = predict_extra(extra_features(g, drift, big_slopes))
+        return math.exp(0.9 * math.log(max(1e-9, p_main))
+                        + 0.1 * math.log(max(1e-9, p_extra)))
+
+    scored = sorted(((blended(g), g["id"]) for g in eligible),
                     key=lambda t: (-t[0], t[1]))
     # A strongly negative platform drift marks a week with no breakout,
     # where only an empty list scores.
